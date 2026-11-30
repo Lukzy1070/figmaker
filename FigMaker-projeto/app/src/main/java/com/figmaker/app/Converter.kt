@@ -10,6 +10,8 @@ import android.graphics.Paint
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
 import com.bumptech.glide.gifdecoder.GifDecoder
 import com.bumptech.glide.gifdecoder.GifHeaderParser
 import com.bumptech.glide.gifdecoder.StandardGifDecoder
@@ -23,6 +25,32 @@ class Media(val frames: List<Bitmap>, val delays: List<Int>) {
 
 class Built(val webp: ByteArray, val animated: Boolean, val tray: ByteArray)
 
+/** Frames pequenos usados só para a prévia animada na tela (não vão para o WebP final). */
+class Preview(val frames: List<Bitmap>, val delays: IntArray) {
+    private val total = delays.sum().coerceAtLeast(1)
+    fun frameAt(timeMs: Long): Bitmap {
+        var t = (timeMs % total).toInt()
+        for (i in frames.indices) {
+            if (t < delays[i]) return frames[i]
+            t -= delays[i]
+        }
+        return frames.last()
+    }
+}
+
+class CancelledException : RuntimeException("cancelado")
+
+/** Permite cancelar e acompanhar o progresso de uma conversão em segundo plano. */
+class Control(
+    private val isCancelled: () -> Boolean = { false },
+    private val onProgress: (Float) -> Unit = {}
+) {
+    fun check() { if (isCancelled()) throw CancelledException() }
+    fun report(f: Float) = onProgress(f.coerceIn(0f, 1f))
+    /** Mapeia o progresso 0..1 desta etapa para a faixa [lo, hi] do total. */
+    fun sub(lo: Float, hi: Float) = Control(isCancelled) { f -> onProgress(lo + (hi - lo) * f) }
+}
+
 /** Um arquivo escolhido + o enquadramento (zoom/posição) definido pelo usuário. */
 class Item(val uri: Uri, val kind: Int, val editorBmp: Bitmap, val srcW: Int, val srcH: Int) {
     companion object {
@@ -31,7 +59,6 @@ class Item(val uri: Uri, val kind: Int, val editorBmp: Bitmap, val srcW: Int, va
         const val VIDEO = 2
     }
 
-    private val ef = editorBmp.width.toFloat() / srcW
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
 
     // saída (512x512) = origem * scale + (tx, ty)   [origem em pixels do arquivo original]
@@ -45,7 +72,18 @@ class Item(val uri: Uri, val kind: Int, val editorBmp: Bitmap, val srcW: Int, va
     val fitScale: Float get() = minOf(Converter.SIZE / srcW.toFloat(), Converter.SIZE / srcH.toFloat())
     val fillScale: Float get() = maxOf(Converter.SIZE / srcW.toFloat(), Converter.SIZE / srcH.toFloat())
 
+    /** Prévia animada (só GIF/vídeo). Carregada em segundo plano e só para o item exibido. */
+    @Volatile var preview: Preview? = null
+    @Volatile var previewLoading = false
+
     init { reset(true) }
+
+    /** Cópia independente do enquadramento atual, para converter sem travar a edição. */
+    fun snapshot(): Item {
+        val c = Item(uri, kind, editorBmp, srcW, srcH)
+        c.scale = scale; c.sx = sx; c.sy = sy; c.tx = tx; c.ty = ty
+        return c
+    }
 
     fun reset(fill: Boolean) {
         scale = if (fill) fillScale else fitScale
@@ -76,14 +114,15 @@ class Item(val uri: Uri, val kind: Int, val editorBmp: Bitmap, val srcW: Int, va
 
     /** Desenha o resultado num quadrado de [size] pixels (usado no editor e na prévia). */
     fun draw(canvas: Canvas, size: Float) {
+        val bmp = preview?.frameAt(SystemClock.uptimeMillis()) ?: editorBmp
         val k = size / Converter.SIZE
         val m = Matrix()
-        m.setScale(scale * sx / ef, scale * sy / ef)
+        m.setScale(scale * sx * srcW / bmp.width, scale * sy * srcH / bmp.height)
         m.postTranslate(tx, ty)
         m.postScale(k, k)
         canvas.save()
         canvas.clipRect(0f, 0f, size, size)
-        canvas.drawBitmap(editorBmp, m, paint)
+        canvas.drawBitmap(bmp, m, paint)
         canvas.restore()
     }
 }
@@ -92,6 +131,8 @@ object Converter {
     const val SIZE = 512
     private const val MAX_FRAMES = 80
     private const val MAX_TOTAL_MS = 10_000
+    private const val PREVIEW_SIDE = 320
+    private const val PREVIEW_FRAMES = 48
     private val renderPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
 
     // ---------- abrir arquivos (para o editor) ----------
@@ -141,7 +182,7 @@ object Converter {
         return Item(uri, Item.STATIC, bmp, bmp.width, bmp.height)
     }
 
-    private fun gifDecoder(bytes: ByteArray): StandardGifDecoder {
+    private fun gifDecoder(bytes: ByteArray, sample: Int = 1): StandardGifDecoder {
         val header = GifHeaderParser().setData(bytes).parseHeader()
         if (header.numFrames <= 0) throw IllegalArgumentException("GIF inválido")
         val provider = object : GifDecoder.BitmapProvider {
@@ -153,7 +194,7 @@ object Converter {
             override fun obtainIntArray(size: Int): IntArray = IntArray(size)
             override fun release(array: IntArray) {}
         }
-        return StandardGifDecoder(provider, header, ByteBuffer.wrap(bytes), 1)
+        return StandardGifDecoder(provider, header, ByteBuffer.wrap(bytes), sample)
     }
 
     private fun openGif(uri: Uri, bytes: ByteArray): Item {
@@ -187,13 +228,13 @@ object Converter {
         return out
     }
 
-    fun buildMedia(ctx: Context, item: Item): Media = when (item.kind) {
+    fun buildMedia(ctx: Context, item: Item, ctl: Control = Control()): Media = when (item.kind) {
         Item.STATIC -> Media(listOf(render(item, item.editorBmp)), listOf(1000))
-        Item.GIF -> gifMedia(ctx, item)
-        else -> videoMedia(ctx, item)
+        Item.GIF -> gifMedia(ctx, item, ctl)
+        else -> videoMedia(ctx, item, ctl)
     }
 
-    private fun gifMedia(ctx: Context, item: Item): Media {
+    private fun gifMedia(ctx: Context, item: Item, ctl: Control): Media {
         val bytes = ctx.contentResolver.openInputStream(item.uri)?.use { it.readBytes() }
             ?: throw IllegalArgumentException("Não consegui abrir o GIF")
         val decoder = gifDecoder(bytes)
@@ -205,6 +246,8 @@ object Converter {
         var accum = 0
         var total = 0
         for (i in 0 until n) {
+            ctl.check()
+            ctl.report(i / n.toFloat())
             decoder.advance()
             val frame = decoder.nextFrame   // precisa decodificar todos (frames dependem dos anteriores)
             var d = decoder.getDelay(i)
@@ -224,7 +267,7 @@ object Converter {
         return Media(frames, delays)
     }
 
-    private fun videoMedia(ctx: Context, item: Item): Media {
+    private fun videoMedia(ctx: Context, item: Item, ctl: Control): Media {
         val r = MediaMetadataRetriever()
         try {
             r.setDataSource(ctx, item.uri)
@@ -234,8 +277,13 @@ object Converter {
             val frames = ArrayList<Bitmap>()
             val delays = ArrayList<Int>()
             var t = 0L
+            // decodifica já no tamanho de que a figurinha precisa (muito mais rápido que o vídeo inteiro)
+            val tw = (item.srcW * item.scale * item.sx).toInt().coerceIn(minOf(64, item.srcW), item.srcW)
+            val th = (item.srcH * item.scale * item.sy).toInt().coerceIn(minOf(64, item.srcH), item.srcH)
             while (t < total && frames.size < MAX_FRAMES) {
-                val f = r.getFrameAtTime(t * 1000, MediaMetadataRetriever.OPTION_CLOSEST)
+                ctl.check()
+                ctl.report(t / total.toFloat())
+                val f = videoFrame(r, t * 1000, tw, th)
                 if (f != null) {
                     frames.add(render(item, f))
                     delays.add(stepMs.toInt())
@@ -244,6 +292,80 @@ object Converter {
             }
             if (frames.isEmpty()) throw IllegalArgumentException("Não consegui ler o vídeo")
             return Media(frames, delays)
+        } finally {
+            r.release()
+        }
+    }
+
+    // ---------- prévia animada (editor / conversa) ----------
+
+    private fun videoFrame(r: MediaMetadataRetriever, tUs: Long, w: Int, h: Int): Bitmap? =
+        if (Build.VERSION.SDK_INT >= 27) {
+            r.getScaledFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST, w, h)
+        } else {
+            r.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST)?.let {
+                if (it.width > w) Bitmap.createScaledBitmap(it, w, h, true) else it
+            }
+        }
+
+    /** Frames pequenos (até ~320 px) para animar a prévia. Retorna null se não houver animação. */
+    fun loadPreview(ctx: Context, item: Item): Preview? = when (item.kind) {
+        Item.GIF -> gifPreview(ctx, item)
+        Item.VIDEO -> videoPreview(ctx, item)
+        else -> null
+    }
+
+    private fun gifPreview(ctx: Context, item: Item): Preview? {
+        val bytes = ctx.contentResolver.openInputStream(item.uri)?.use { it.readBytes() } ?: return null
+        val sample = Integer.highestOneBit((maxOf(item.srcW, item.srcH) / PREVIEW_SIDE).coerceAtLeast(1))
+        val decoder = gifDecoder(bytes, sample)
+        val n = decoder.frameCount
+        val step = (n + PREVIEW_FRAMES - 1) / PREVIEW_FRAMES
+        val frames = ArrayList<Bitmap>()
+        val delays = ArrayList<Int>()
+        var accum = 0
+        var total = 0
+        for (i in 0 until n) {
+            decoder.advance()
+            val frame = decoder.nextFrame
+            var d = decoder.getDelay(i)
+            if (d <= 10) d = 100
+            accum += d
+            if (i % step == step - 1 || i == n - 1) {
+                val copy = frame?.copy(Bitmap.Config.ARGB_8888, false)
+                if (copy != null) {
+                    if (total + accum > MAX_TOTAL_MS && frames.isNotEmpty()) break
+                    frames.add(copy)
+                    delays.add(accum)
+                    total += accum
+                }
+                accum = 0
+            }
+        }
+        return if (frames.size > 1) Preview(frames, delays.toIntArray()) else null
+    }
+
+    private fun videoPreview(ctx: Context, item: Item): Preview? {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(ctx, item.uri)
+            val durMs = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 3000L
+            val total = minOf(durMs, 8000L)
+            val stepMs = maxOf(100L, total / PREVIEW_FRAMES)
+            val s = PREVIEW_SIDE.toFloat() / maxOf(item.srcW, item.srcH)
+            val w = (item.srcW * s).toInt().coerceIn(minOf(16, item.srcW), item.srcW)
+            val h = (item.srcH * s).toInt().coerceIn(minOf(16, item.srcH), item.srcH)
+            val frames = ArrayList<Bitmap>()
+            val delays = ArrayList<Int>()
+            var t = 0L
+            while (t < total && frames.size < PREVIEW_FRAMES) {
+                videoFrame(r, t * 1000, w, h)?.let {
+                    frames.add(it)
+                    delays.add(stepMs.toInt())
+                }
+                t += stepMs
+            }
+            return if (frames.size > 1) Preview(frames, delays.toIntArray()) else null
         } finally {
             r.release()
         }
@@ -265,18 +387,36 @@ object Converter {
         return f to d
     }
 
-    /** WebP final respeitando os limites do WhatsApp (100 KB estático, 500 KB animado). */
-    fun encode(media: Media): ByteArray {
-        val limit = if (media.animated) 490_000 else 98_000
+    /**
+     * WebP final respeitando os limites do WhatsApp (100 KB estático, 500 KB animado).
+     * Em vez de testar dezenas de combinações, usa o tamanho de cada tentativa para
+     * decidir se baixa a qualidade ou tira quadros, então costuma acertar em 2-4 tentativas.
+     */
+    fun encode(media: Media, ctl: Control = Control()): ByteArray {
+        val animated = media.animated
+        val limit = if (animated) 490_000 else 98_000
+        val method = if (animated) 3 else 4
         var step = 1
-        while (true) {
+        var q = if (animated) 65 else 80
+
+        for (attempt in 1..8) {
+            ctl.check()
+            ctl.report((attempt - 1) / 4f)
             val (bmps, dels) = subsample(media, step)
-            for (q in intArrayOf(75, 55, 35, 20, 8)) {
-                val out = WebpEncoder.encode(bmps.toTypedArray(), dels.toIntArray(), q, false) ?: continue
-                if (out.size <= limit) return out
+            val out = WebpEncoder.encode(bmps.toTypedArray(), dels.toIntArray(), q, false, method)
+                ?: throw IllegalStateException("Falha ao gerar o WebP")
+            if (out.size <= limit) return out
+
+            val ratio = out.size.toFloat() / limit
+            val canDropFrames = animated && bmps.size > 3 && step < 12
+            val canLowerQuality = q > 5
+            when {
+                canDropFrames && (ratio > 1.8f || !canLowerQuality) ->
+                    step = maxOf(step + 1, Math.ceil(step * ratio / 1.3).toInt()).coerceAtMost(12)
+                canLowerQuality ->
+                    q = maxOf(5, minOf(q - 8, q - (15 + 25 * (ratio - 1f)).toInt()))
+                else -> break
             }
-            if (!media.animated || bmps.size <= 3 || step >= 8) break
-            step++
         }
         throw IllegalStateException("Arquivo grande demais para o limite do WhatsApp")
     }

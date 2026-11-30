@@ -4,8 +4,9 @@
 #include "webp/mux.h"
 
 extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_figmaker_app_WebpEncoder_encode(JNIEnv* env, jobject, jobjectArray bitmaps,
-                                         jintArray durations, jint quality, jboolean lossless) {
+Java_com_figmaker_app_WebpEncoder_encodeNative(JNIEnv* env, jobject, jobjectArray bitmaps,
+                                               jintArray durations, jint quality, jboolean lossless,
+                                               jint method) {
     jsize n = env->GetArrayLength(bitmaps);
     if (n <= 0) return nullptr;
 
@@ -36,7 +37,8 @@ Java_com_figmaker_app_WebpEncoder_encode(JNIEnv* env, jobject, jobjectArray bitm
     WebPConfigInit(&config);
     config.lossless = lossless ? 1 : 0;
     config.quality = (float) quality;
-    config.method = 4;
+    config.method = method < 0 ? 0 : (method > 6 ? 6 : method);  // 0 = rápido, 6 = lento/menor
+    config.thread_level = 1;  // usa mais de um núcleo do celular
     config.exact = lossless ? 1 : 0;
 
     bool ok = enc != nullptr && WebPValidateConfig(&config);

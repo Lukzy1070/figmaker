@@ -97,6 +97,7 @@ class CropView(ctx: Context) : View(ctx) {
         drawBg(c, bg, w, height.toFloat())
         item?.draw(c, w)
         c.drawRect(0f, 0f, w, height.toFloat(), border)
+        if (item?.preview != null) postInvalidateOnAnimation()
     }
 }
 
@@ -130,5 +131,6 @@ class ChatPreview(ctx: Context) : View(ctx) {
         c.translate(width - s - 12 * d, height - s - 8 * d)
         item?.draw(c, s)
         c.restore()
+        if (item?.preview != null) postInvalidateOnAnimation()
     }
 }

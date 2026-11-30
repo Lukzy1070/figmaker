@@ -8,20 +8,28 @@ import android.os.Bundle
 import android.text.InputFilter
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.SeekBar
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private val items = ArrayList<Item>()
     private var cur = 0
     private var bgMode = 0
-    private var working = false
+    private var loading = false       // abrindo arquivos escolhidos
+    private var converting = false    // gerando o pacote (a edição continua liberada)
+    @Volatile private var cancelFlag = false
+    private val workExec = Executors.newSingleThreadExecutor()
+    private val previewExec = Executors.newSingleThreadExecutor()
+    private val loadExec = Executors.newSingleThreadExecutor()
 
     private lateinit var crop: CropView
     private lateinit var chat: ChatPreview
@@ -29,6 +37,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var packsBox: LinearLayout
     private lateinit var createBtn: Button
+    private lateinit var progress: ProgressBar
     private lateinit var nameEdit: EditText
     private lateinit var ownerEdit: EditText
     private lateinit var barW: SeekBar
@@ -185,8 +194,16 @@ class MainActivity : Activity() {
         root.addView(nameEdit)
         root.addView(ownerEdit)
 
-        createBtn = btn("Criar pacote de figurinhas") { createPacks() }
+        createBtn = btn(CREATE_LABEL) { createPacks() }
         root.addView(createBtn)
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        root.addView(progress)
 
         status = TextView(this).apply {
             gravity = Gravity.CENTER
@@ -212,7 +229,38 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun current(): Item? = if (working) null else items.getOrNull(cur)
+    private fun current(): Item? = items.getOrNull(cur)
+
+    override fun onDestroy() {
+        cancelFlag = true
+        workExec.shutdownNow()
+        previewExec.shutdownNow()
+        loadExec.shutdownNow()
+        super.onDestroy()
+    }
+
+    /** Carrega a prévia animada só do item exibido; as dos outros são liberadas para poupar memória. */
+    private fun ensurePreview(item: Item?) {
+        items.forEach { if (it !== item) it.preview = null }
+        if (item == null || item.kind == Item.STATIC || item.preview != null || item.previewLoading) return
+        item.previewLoading = true
+        try {
+            previewExec.execute {
+                try {
+                    item.preview = Converter.loadPreview(this, item)
+                } catch (e: Throwable) {
+                    // sem prévia animada: continua mostrando o primeiro quadro
+                } finally {
+                    item.previewLoading = false
+                }
+                runOnUiThread {
+                    if (items.getOrNull(cur) === item) refresh() else item.preview = null
+                }
+            }
+        } catch (e: Exception) {
+            item.previewLoading = false
+        }
+    }
 
     private fun refresh() {
         crop.invalidate()
@@ -229,23 +277,24 @@ class MainActivity : Activity() {
         }
         syncStretch(true)
         refresh()
+        ensurePreview(it)
     }
 
     private fun move(delta: Int) {
-        if (working || items.isEmpty()) return
+        if (items.isEmpty()) return
         cur = (cur + delta + items.size) % items.size
         showCurrent()
     }
 
     private fun removeCurrent() {
-        if (working || items.isEmpty()) return
+        if (items.isEmpty()) return
         items.removeAt(cur)
         cur = cur.coerceIn(0, maxOf(items.size - 1, 0))
         showCurrent()
     }
 
     private fun pickFiles() {
-        if (working) return
+        if (loading) return
         val i = Intent(Intent.ACTION_GET_CONTENT).apply {
             type = "*/*"
             putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
@@ -274,10 +323,10 @@ class MainActivity : Activity() {
     }
 
     private fun loadUris(uris: List<Uri>) {
-        if (working) return
-        working = true
+        if (loading) return
+        loading = true
         status.text = "Carregando..."
-        Thread {
+        loadExec.execute {
             var fail = 0
             val added = ArrayList<Item>()
             uris.forEachIndexed { i, u ->
@@ -287,20 +336,33 @@ class MainActivity : Activity() {
                 runOnUiThread { status.text = "Carregando ${i + 1}/${uris.size}..." }
             }
             runOnUiThread {
-                working = false
+                loading = false
                 val first = items.size
                 items.addAll(added)
                 if (added.isNotEmpty()) cur = first
-                packsBox.removeAllViews()
+                if (!converting) packsBox.removeAllViews()
                 showCurrent()
-                status.text = if (fail > 0) "$fail arquivo(s) não puderam ser abertos"
-                else "${items.size} arquivo(s). Ajuste cada um e toque em Criar pacote."
+                if (!converting) {
+                    status.text = if (fail > 0) "$fail arquivo(s) não puderam ser abertos"
+                    else "${items.size} arquivo(s). Ajuste cada um e toque em Criar pacote."
+                }
             }
-        }.start()
+        }
+    }
+
+    private fun finishConversion(message: String) {
+        converting = false
+        createBtn.text = CREATE_LABEL
+        progress.visibility = View.GONE
+        status.text = message
     }
 
     private fun createPacks() {
-        if (working) return
+        if (converting) {            // o botão vira "Cancelar" durante a conversão
+            cancelFlag = true
+            status.text = "Cancelando..."
+            return
+        }
         if (items.isEmpty()) {
             Toast.makeText(this, "Escolha um arquivo primeiro", Toast.LENGTH_SHORT).show()
             return
@@ -309,40 +371,47 @@ class MainActivity : Activity() {
         val owner = ownerEdit.text.toString().trim()
         getSharedPreferences("figmaker", MODE_PRIVATE).edit()
             .putString("pack_name", packName).putString("owner", owner).apply()
-        working = true
-        createBtn.isEnabled = false
+
+        converting = true
+        cancelFlag = false
+        createBtn.text = "Cancelar conversão"
+        progress.progress = 0
+        progress.visibility = View.VISIBLE
         packsBox.removeAllViews()
-        val snapshot = items.toList()
-        Thread {
+        // cópia do enquadramento atual: dá para continuar editando/removendo enquanto converte
+        val snapshot = items.map { it.snapshot() }
+        val total = snapshot.size
+
+        workExec.execute {
             try {
                 val built = ArrayList<Built>()
                 snapshot.forEachIndexed { idx, item ->
                     runOnUiThread {
-                        status.text = "Convertendo ${idx + 1}/${snapshot.size}..." +
+                        status.text = "Convertendo ${idx + 1}/$total..." +
                             (if (item.kind == Item.VIDEO) " (vídeo demora mais)" else "")
                     }
-                    val media = Converter.buildMedia(this, item)
-                    val webp = Converter.encode(media)
+                    val ctl = Control({ cancelFlag }) { f ->
+                        val p = ((idx + f) / total * 1000).toInt()
+                        runOnUiThread { progress.progress = p }
+                    }
+                    val media = Converter.buildMedia(this, item, ctl.sub(0f, 0.6f))
+                    val webp = Converter.encode(media, ctl.sub(0.6f, 1f))
                     built.add(Built(webp, media.animated, Converter.tray(media.frames[0])))
                     media.frames.forEach { it.recycle() }
                 }
                 val packs = StickerStore.createPacks(this, built, packName, owner)
                 runOnUiThread {
-                    working = false
-                    createBtn.isEnabled = true
-                    status.text = "Pronto! Toque para adicionar ao WhatsApp:"
+                    finishConversion("Pronto! Toque para adicionar ao WhatsApp:")
                     for (p in packs) {
                         packsBox.addView(btn("Adicionar: ${p.name} (${p.count})") { addToWhatsApp(p.id, p.name) })
                     }
                 }
+            } catch (e: CancelledException) {
+                runOnUiThread { finishConversion("Conversão cancelada.") }
             } catch (e: Throwable) {
-                runOnUiThread {
-                    working = false
-                    createBtn.isEnabled = true
-                    status.text = "Erro: ${e.message ?: e.javaClass.simpleName}"
-                }
+                runOnUiThread { finishConversion("Erro: ${e.message ?: e.javaClass.simpleName}") }
             }
-        }.start()
+        }
     }
 
     private fun addToWhatsApp(id: String, name: String) {
@@ -356,5 +425,9 @@ class MainActivity : Activity() {
         } catch (e: ActivityNotFoundException) {
             Toast.makeText(this, "WhatsApp não encontrado", Toast.LENGTH_LONG).show()
         }
+    }
+
+    companion object {
+        private const val CREATE_LABEL = "Criar pacote de figurinhas"
     }
 }

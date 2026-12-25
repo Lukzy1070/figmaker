@@ -26,6 +26,9 @@ jobs:
       - name: Baixar libwebp (encoder de WebP animado)
         run: git clone --depth 1 --branch v1.4.0 https://github.com/webmproject/libwebp.git app/src/main/cpp/libwebp
 
+      - name: Baixar libopus (sons das figurinhas)
+        run: git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git app/src/main/cpp/opus
+
       - name: Instalar NDK e CMake
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true

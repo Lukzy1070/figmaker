@@ -63,11 +63,20 @@ class StickerProvider : ContentProvider() {
     }
 
     private fun stickers(id: String): Cursor {
-        val c = MatrixCursor(arrayOf("sticker_file_name", "sticker_emoji", "sticker_accessibility_text"))
+        val c = MatrixCursor(
+            arrayOf(
+                "sticker_file_name", "sticker_emoji", "sticker_accessibility_text",
+                "sticker_sound_file_name"
+            )
+        )
         if (safe(id)) {
             for (i in 1..30) {
-                if (File(File(StickerStore.dir(context!!), id), "sticker_$i.webp").exists())
-                    c.addRow(arrayOf<Any>("sticker_$i.webp", "😀", "Figurinha"))
+                val d = File(StickerStore.dir(context!!), id)
+                if (File(d, "sticker_$i.webp").exists()) {
+                    // vazio = figurinha sem som
+                    val sound = if (File(d, "sticker_$i.opus").exists()) "sticker_$i.opus" else ""
+                    c.addRow(arrayOf<Any>("sticker_$i.webp", "😀", "Figurinha", sound))
+                }
             }
         }
         return c
@@ -92,7 +101,11 @@ class StickerProvider : ContentProvider() {
             1 -> "vnd.android.cursor.dir/vnd.$a.metadata"
             2 -> "vnd.android.cursor.item/vnd.$a.metadata"
             3 -> "vnd.android.cursor.dir/vnd.$a.stickers"
-            4 -> if (uri.lastPathSegment?.endsWith(".png") == true) "image/png" else "image/webp"
+            4 -> when {
+                uri.lastPathSegment?.endsWith(".png") == true -> "image/png"
+                uri.lastPathSegment?.endsWith(".opus") == true -> "audio/ogg"
+                else -> "image/webp"
+            }
             else -> throw IllegalArgumentException("Unknown URI: $uri")
         }
     }

@@ -31,7 +31,10 @@ object StickerStore {
                 val id = "pack_${now}_${if (anim) "a" else "s"}$ci"
                 val d = File(dir(ctx), id)
                 d.mkdirs()
-                chunk.forEachIndexed { i, b -> File(d, "sticker_${i + 1}.webp").writeBytes(b.webp) }
+                chunk.forEachIndexed { i, b ->
+                    File(d, "sticker_${i + 1}.webp").writeBytes(b.webp)
+                    b.sound?.let { File(d, "sticker_${i + 1}.opus").writeBytes(it.opus) }
+                }
                 var n = chunk.size
                 if (n < 3) {
                     val blank = Converter.blank(anim)

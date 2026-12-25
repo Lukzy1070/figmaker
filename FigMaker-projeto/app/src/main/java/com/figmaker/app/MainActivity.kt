@@ -1,8 +1,10 @@
 package com.figmaker.app
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputFilter
@@ -18,6 +20,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
@@ -44,6 +47,12 @@ class MainActivity : Activity() {
     private lateinit var barH: SeekBar
     private lateinit var lblW: TextView
     private lateinit var lblH: TextView
+    private lateinit var soundLbl: TextView
+    private lateinit var videoSoundBtn: Button
+    private lateinit var editSoundBtn: Button
+    private lateinit var clearSoundBtn: Button
+    private var soundTarget: Item? = null   // figurinha que está escolhendo o som
+    private var player: MediaPlayer? = null
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -179,6 +188,26 @@ class MainActivity : Activity() {
         root.addView(rowW)
         root.addView(rowH)
 
+        // som opcional da figurinha atual
+        soundLbl = TextView(this).apply {
+            gravity = Gravity.CENTER
+            textSize = 12f
+            setPadding(0, dp(8), 0, 0)
+        }
+        root.addView(soundLbl)
+        val soundRow = row()
+        soundRow.addView(btn("Escolher som", 1f) { pickSound() })
+        videoSoundBtn = btn("Do vídeo", 1f) { current()?.let { loadSound(it, it.uri) } }
+        editSoundBtn = btn("Ajustar", 0.9f) {
+            current()?.let { itm -> itm.sound?.let { editSound(itm, it.source, it.settings) } }
+        }
+        clearSoundBtn = btn("Tirar", 0.8f) { current()?.let { setSound(it, null) } }
+        soundRow.addView(videoSoundBtn)
+        soundRow.addView(editSoundBtn)
+        soundRow.addView(clearSoundBtn)
+        root.addView(soundRow)
+        syncSound()
+
         root.addView(TextView(this).apply {
             text = "Prévia na conversa (tamanho aproximado)"
             gravity = Gravity.CENTER
@@ -233,6 +262,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         cancelFlag = true
+        stopSound()
         workExec.shutdownNow()
         previewExec.shutdownNow()
         loadExec.shutdownNow()
@@ -276,6 +306,7 @@ class MainActivity : Activity() {
             "${cur + 1}/${items.size} · $tipo"
         }
         syncStretch(true)
+        syncSound()
         refresh()
         ensurePreview(it)
     }
@@ -291,6 +322,176 @@ class MainActivity : Activity() {
         items.removeAt(cur)
         cur = cur.coerceIn(0, maxOf(items.size - 1, 0))
         showCurrent()
+    }
+
+    // ---------- som ----------
+
+    private fun syncSound() {
+        val itm = current()
+        val s = itm?.sound
+        soundLbl.text = if (s == null) "Sem som" else
+            "Com som: ${"%.1f".format(s.durationMs / 1000f)} s · ${(s.opus.size + 1023) / 1024} KB"
+        videoSoundBtn.isEnabled = itm?.kind == Item.VIDEO
+        editSoundBtn.isEnabled = s != null
+        clearSoundBtn.isEnabled = s != null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pickSound() {
+        soundTarget = current() ?: run {
+            Toast.makeText(this, "Escolha um arquivo primeiro", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val i = Intent(Intent.ACTION_GET_CONTENT).apply {
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/*", "video/*"))
+            addCategory(Intent.CATEGORY_OPENABLE)
+        }
+        startActivityForResult(Intent.createChooser(i, "Escolher som"), 101)
+    }
+
+    private fun loadSound(item: Item, uri: Uri) {
+        status.text = "Preparando som..."
+        loadExec.execute {
+            try {
+                val source = SoundConverter.load(this, uri)
+                runOnUiThread {
+                    if (!isFinishing) {
+                        status.text = "Ajuste o som e toque em Salvar."
+                        editSound(item, source, SoundConverter.defaults(source))
+                    }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread { status.text = "Não consegui usar esse som: ${e.message ?: e.javaClass.simpleName}" }
+            }
+        }
+    }
+
+    private fun setSound(item: Item, sound: Sound?) {
+        stopSound()
+        item.sound = sound
+        syncSound()
+        if (!converting) packsBox.removeAllViews()   // pacotes já criados não mudam
+        status.text = (if (sound == null) "Som removido." else "Som adicionado.") +
+            (if (converting) " Vale para o próximo pacote." else " Toque em Criar pacote.")
+    }
+
+    private fun editSound(item: Item, source: ShortArray, initial: SoundSettings) {
+        val step = 100 // ms
+        val total = source.size / 48 / step
+        val maxClip = SoundConverter.MAX_CLIP_MS / step
+        var start = initial.startMs / step
+        var end = initial.endMs / step
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), 0)
+        }
+        fun slider(max: Int, value: Int, onChange: (Int, Boolean) -> Unit): Pair<TextView, SeekBar> {
+            val label = TextView(this)
+            val bar = SeekBar(this)
+            bar.max = max
+            bar.progress = value
+            bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) = onChange(p, fromUser)
+                override fun onStartTrackingTouch(s: SeekBar) {}
+                override fun onStopTrackingTouch(s: SeekBar) {}
+            })
+            box.addView(label)
+            box.addView(bar)
+            return label to bar
+        }
+
+        var startUi: Pair<TextView, SeekBar>? = null
+        var endUi: Pair<TextView, SeekBar>? = null
+        fun time(v: Int) = "%.1f s".format(v * step / 1000f)
+        fun showTimes() {
+            startUi?.first?.text = "Começa em ${time(start)}"
+            endUi?.first?.text = "Termina em ${time(end)} (trecho de ${time(end - start)})"
+        }
+        startUi = slider(total - 1, start) { p, user ->
+            if (user) {
+                start = p
+                end = end.coerceIn(start + 1, minOf(total, start + maxClip))
+                endUi?.second?.progress = end
+                showTimes()
+            }
+        }
+        endUi = slider(total, end) { p, user ->
+            if (user) {
+                end = p.coerceAtLeast(1)
+                start = start.coerceIn(maxOf(0, end - maxClip), end - 1)
+                startUi?.second?.progress = start
+                showTimes()
+            }
+        }
+        showTimes()
+
+        var volume = initial.volume
+        var semitones = initial.semitones
+        var volUi: Pair<TextView, SeekBar>? = null
+        volUi = slider(200, volume) { p, _ -> volume = p; volUi?.first?.text = "Volume $p%" }
+        volUi.first.text = "Volume $volume%"
+        var pitchUi: Pair<TextView, SeekBar>? = null
+        fun pitchText() = "Tom ${if (semitones > 0) "+" else ""}$semitones (- grave · + agudo)"
+        pitchUi = slider(24, semitones + 12) { p, _ -> semitones = p - 12; pitchUi?.first?.text = pitchText() }
+        pitchUi.first.text = pitchText()
+
+        fun settings() = SoundSettings(start * step, end * step, volume, semitones)
+        var open = true
+        val listen = btn("Ouvir") {}
+        listen.setOnClickListener {
+            val set = settings()
+            stopSound()
+            listen.isEnabled = false
+            loadExec.execute {
+                val result = runCatching { SoundConverter.render(source, set) }
+                runOnUiThread {
+                    listen.isEnabled = true
+                    if (open) result.fold({ playSound(it) }, { toast("Erro no som: ${it.message}") })
+                }
+            }
+        }
+        box.addView(listen)
+
+        AlertDialog.Builder(this)
+            .setTitle("Ajustar som")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Salvar") { _, _ ->
+                val set = settings()
+                status.text = "Preparando som..."
+                loadExec.execute {
+                    val result = runCatching { SoundConverter.render(source, set) }
+                    runOnUiThread {
+                        result.fold({ setSound(item, it) }, { status.text = "Erro no som: ${it.message}" })
+                    }
+                }
+            }
+            .setOnDismissListener { open = false; stopSound() }
+            .show()
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    private fun playSound(s: Sound) {
+        stopSound()
+        try {
+            val f = File(cacheDir, "preview.opus")
+            f.writeBytes(s.opus)
+            player = MediaPlayer().apply {
+                setDataSource(f.absolutePath)
+                prepare()
+                start()
+            }
+        } catch (e: Exception) {
+            toast("Não consegui tocar o som")
+        }
+    }
+
+    private fun stopSound() {
+        player?.release()
+        player = null
     }
 
     private fun pickFiles() {
@@ -316,6 +517,9 @@ class MainActivity : Activity() {
                 data.data?.let { uris.add(it) }
             }
             loadUris(uris)
+        } else if (requestCode == 101 && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            soundTarget?.let { loadSound(it, uri) }
         } else if (requestCode == 200 && resultCode == RESULT_CANCELED) {
             val err = data?.getStringExtra("validation_error")
             if (err != null) status.text = "WhatsApp recusou: $err"
@@ -396,7 +600,7 @@ class MainActivity : Activity() {
                     }
                     val media = Converter.buildMedia(this, item, ctl.sub(0f, 0.6f))
                     val webp = Converter.encode(media, ctl.sub(0.6f, 1f))
-                    built.add(Built(webp, media.animated, Converter.tray(media.frames[0])))
+                    built.add(Built(webp, media.animated, Converter.tray(media.frames[0]), item.sound))
                     media.frames.forEach { it.recycle() }
                 }
                 val packs = StickerStore.createPacks(this, built, packName, owner)

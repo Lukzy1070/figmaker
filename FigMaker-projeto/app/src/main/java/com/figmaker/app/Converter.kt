@@ -23,7 +23,7 @@ class Media(val frames: List<Bitmap>, val delays: List<Int>) {
     val animated: Boolean get() = frames.size > 1
 }
 
-class Built(val webp: ByteArray, val animated: Boolean, val tray: ByteArray)
+class Built(val webp: ByteArray, val animated: Boolean, val tray: ByteArray, val sound: Sound? = null)
 
 /** Frames pequenos usados só para a prévia animada na tela (não vão para o WebP final). */
 class Preview(val frames: List<Bitmap>, val delays: IntArray) {
@@ -76,12 +76,16 @@ class Item(val uri: Uri, val kind: Int, val editorBmp: Bitmap, val srcW: Int, va
     @Volatile var preview: Preview? = null
     @Volatile var previewLoading = false
 
+    /** Som opcional da figurinha, já convertido para .opus. */
+    var sound: Sound? = null
+
     init { reset(true) }
 
     /** Cópia independente do enquadramento atual, para converter sem travar a edição. */
     fun snapshot(): Item {
         val c = Item(uri, kind, editorBmp, srcW, srcH)
         c.scale = scale; c.sx = sx; c.sy = sy; c.tx = tx; c.ty = ty
+        c.sound = sound
         return c
     }
 
